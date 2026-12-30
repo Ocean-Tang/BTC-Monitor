@@ -15,6 +15,7 @@ BTC-USD 日线信号监控与历史统计工具。当前分析使用 **MA20、MA
 | `results_90d/summary.csv` | 30 类信号及买卖合计的胜率、平均幅度、持续时间、风险。 |
 | `results_90d/events.csv` | 575 条逐次信号明细，其中 552 条有完整 90 天观察期。 |
 | `reports/BTC_90D.xlsx` | 可筛选的统计报表，包含统计汇总、逐次明细和日线行情。 |
+| `monitor_data/logs/monitor.log` | 运行时自动生成的日志，按天轮转，保留30天；该目录不会提交到 Git。 |
 | `data/btc_daily_warmup.csv` | 复现本次统计的 BTC-USD 日线，含额外预热数据。 |
 | `README_monitor.md` | 邮件配置、每天定时运行、录入交易、止盈止损的使用说明。 |
 | `README_ALERTS.md` | 原日线/周线提醒程序和信号规则说明。 |

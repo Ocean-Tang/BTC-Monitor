@@ -1,8 +1,10 @@
 import argparse
+import logging
 import os
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -17,8 +19,12 @@ from btc_monitor import (
     build_signal_email,
     build_trade_email,
     close_trade,
+    configure_logging,
+    load_env_file,
     load_statistics,
+    main as monitor_main,
     read_json,
+    prune_old_logs,
     run_monitor,
     send_email,
     trade_snapshot,
@@ -41,6 +47,10 @@ class MonitorTests(unittest.TestCase):
         )
 
     def tearDown(self):
+        logger = logging.getLogger("btc_monitor")
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+            handler.close()
         self.temp.cleanup()
 
     def test_trade_lifecycle_and_thresholds(self):
@@ -113,6 +123,90 @@ class MonitorTests(unittest.TestCase):
                 MailSettings.from_env()
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(MailSettings.from_env())
+
+    def test_main_loads_dotenv_and_cli_recipient_wins(self):
+        dotenv = Path(self.temp.name) / ".env"
+        dotenv.write_text(
+            'SMTP_HOST="smtp.example.com"\n'
+            'SMTP_PORT=587 # STARTTLS\n'
+            "SMTP_USERNAME='from@example.com'\n"
+            'SMTP_PASSWORD="secret#123"\n'
+            'MAIL_FROM=from@example.com\n'
+            'MAIL_TO="dotenv@example.com"\n',
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=True), patch("btc_monitor.ROOT", Path(self.temp.name)), patch(
+            "btc_monitor.send_email"
+        ) as send, patch.object(
+            sys, "argv", ["btc_monitor.py", "email-test", "--email-to", "cli@example.com"]
+        ):
+            self.assertEqual(monitor_main(), 0)
+        settings = send.call_args.args[0]
+        self.assertEqual(settings.recipients, ("cli@example.com",))
+        self.assertEqual(settings.password, "secret#123")
+        self.assertEqual(settings.port, 587)
+        self.assertIsInstance(send.call_args.args[0], MailSettings)
+        log_file = Path(self.temp.name) / "monitor_data" / "logs" / "monitor.log"
+        contents = log_file.read_text(encoding="utf-8")
+        self.assertIn("程序启动 command=email-test", contents)
+        self.assertIn("测试邮件 SMTP 提交成功", contents)
+        self.assertIn("程序结束 command=email-test exit_code=0", contents)
+        self.assertNotIn("cli@example.com", contents)
+        self.assertNotIn("secret#123", contents)
+
+    def test_dotenv_does_not_override_process_environment(self):
+        dotenv = Path(self.temp.name) / ".env"
+        dotenv.write_text(
+            "MAIL_TO=file@example.com\nexport SMTP_HOST=file.example.com\n"
+            "MAIL_FROM=sender@example.com\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"MAIL_TO": "process@example.com"}, clear=True):
+            loaded = load_env_file(dotenv)
+            settings = MailSettings.from_env()
+        self.assertEqual(loaded, {"SMTP_HOST", "MAIL_FROM"})
+        self.assertEqual(settings.recipients, ("process@example.com",))
+        self.assertEqual(settings.host, "file.example.com")
+
+    def test_malformed_dotenv_reports_line(self):
+        dotenv = Path(self.temp.name) / ".env"
+        dotenv.write_text('MAIL_TO="unterminated\n', encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "第 1 行"):
+                load_env_file(dotenv)
+
+    def test_log_redaction_and_exception_traceback(self):
+        with patch.dict(os.environ, {"SMTP_PASSWORD": "top-secret-code"}, clear=True):
+            logger = configure_logging(Path(self.temp.name))
+            logger.info("mail=alice@example.com password=top-secret-code SMTP_PASSWORD=other-secret")
+            try:
+                raise RuntimeError("delivery failed for bob@example.com with top-secret-code")
+            except RuntimeError:
+                logger.exception("邮件发送失败")
+            for handler in logger.handlers:
+                handler.flush()
+        text = (Path(self.temp.name) / "logs" / "monitor.log").read_text(encoding="utf-8")
+        self.assertNotIn("alice@example.com", text)
+        self.assertNotIn("bob@example.com", text)
+        self.assertNotIn("top-secret-code", text)
+        self.assertNotIn("other-secret", text)
+        self.assertIn("[EMAIL_REDACTED]", text)
+        self.assertIn("SMTP_PASSWORD=[REDACTED]", text)
+        self.assertIn("Traceback (most recent call last)", text)
+        self.assertIn("RuntimeError: delivery failed", text)
+
+    def test_old_log_pruning(self):
+        logs = Path(self.temp.name) / "logs"
+        logs.mkdir()
+        old = logs / "monitor.log.2026-10-01"
+        recent = logs / "monitor.log.2026-12-20"
+        active = logs / "monitor.log"
+        for path in (old, recent, active):
+            path.write_text("test", encoding="utf-8")
+        prune_old_logs(logs, keep_days=30, today=date(2026, 12, 30))
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(active.exists())
 
     def test_new_signal_is_marked_only_after_email(self):
         root = Path(__file__).resolve().parents[1]

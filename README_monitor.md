@@ -39,7 +39,9 @@ python btc_monitor.py email-test
 - 多个收件人：`MAIL_TO="one@example.com,two@example.com"`。
 - 无用户名和密码的本地 SMTP 可以不设置这两个变量。公网邮箱通常需要认证。
 
-`.env.example` 只是字段示例，程序不会自动读取该文件。以上 PowerShell 变量仅对当前终端有效；长期定时运行时，请在任务运行账户中配置同名环境变量。不要把真实授权码写进代码或提交到版本库。
+程序启动时会自动读取与 `btc_monitor.py` 同目录的 `.env`，因此可以把上述 `KEY=VALUE` 写入该文件，无需每次在终端设置。系统环境变量优先于 `.env`；`--email-to` 优先于 `MAIL_TO`。支持空行、注释、单双引号和 `export KEY=VALUE`，但不会执行文件中的命令或展开变量。
+
+`.env.example` 只是字段模板，不会作为配置文件读取。可以执行 `Copy-Item .env.example .env` 后编辑 `.env`。真实授权码只保存在 `.env`，该文件已被 Git 忽略。以上 PowerShell 变量仅对当前终端有效；长期定时运行时，可以直接使用项目根目录的 `.env`。
 
 ## 3. 开始监控
 
@@ -95,6 +97,7 @@ python btc_monitor.py trade close --id T0001 --date 2026-12-20 --price 55000
 - `monitor_data/trades.json`：交易台账。
 - `monitor_data/alert_state.json`：邮件去重状态。
 - `monitor_data/latest_status.json`：最近一次行情、信号和持仓快照。
+- `monitor_data/logs/monitor.log`：运行日志。记录启动和结束、耗时、行情日期与收盘价、三条均线、信号、持仓盈亏、止盈止损事件、邮件提交结果以及完整异常堆栈。日志每天本地时间零点轮转，保留最近30个历史文件。邮箱地址和 SMTP 密码会在写入前自动脱敏，日志不记录交易备注。
 - 盈亏按最新已收盘日线估值，不是交易所实时价格。
 - 止盈止损按日线收盘判断，只提醒，不自动平仓。盘中可能提前穿越阈值，实际成交也可能有滑点。
 - 暂时只记录 BTC 现货买入和卖出，不处理做空、杠杆、手续费、部分平仓或资金费率。

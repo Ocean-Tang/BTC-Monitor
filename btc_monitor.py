@@ -6,15 +6,19 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import logging
 import os
+import re
 import smtplib
 import ssl
 import sys
 import time
+import traceback
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import getaddresses
+from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +30,114 @@ from stats_90d import CONFIG, strategy_name, strategy_names
 
 ROOT = Path(__file__).resolve().parent
 ALL_STRATEGIES = {name for side in ("买入", "卖出") for name in strategy_names(side)}
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+SECRET_PATTERN = re.compile(r"(?i)\b(SMTP_PASSWORD|MAIL_PASSWORD|AUTH_CODE)\s*([=:])\s*([^\s,;]+)")
+
+
+def load_env_file(path: Path | None = None) -> set[str]:
+    target = ROOT / ".env" if path is None else path
+    if not target.exists():
+        return set()
+    loaded: set[str] = set()
+    for line_number, raw_line in enumerate(target.read_text(encoding="utf-8-sig").splitlines(), 1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, separator, raw_value = line.partition("=")
+        key = key.strip()
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ValueError(f".env 第 {line_number} 行格式错误，应为 KEY=VALUE")
+        raw_value = raw_value.strip()
+        if raw_value.startswith('"'):
+            try:
+                value, end = json.JSONDecoder().raw_decode(raw_value)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f".env 第 {line_number} 行双引号字符串格式错误") from exc
+            if not isinstance(value, str):
+                raise ValueError(f".env 第 {line_number} 行必须是字符串")
+            trailing = raw_value[end:].strip()
+        elif raw_value.startswith("'"):
+            end = raw_value.find("'", 1)
+            if end < 0:
+                raise ValueError(f".env 第 {line_number} 行单引号未闭合")
+            value = raw_value[1:end]
+            trailing = raw_value[end + 1:].strip()
+        else:
+            value = re.split(r"\s+#", raw_value, maxsplit=1)[0].strip()
+            trailing = ""
+        if trailing and not trailing.startswith("#"):
+            raise ValueError(f".env 第 {line_number} 行引号后只能跟注释")
+        if key not in os.environ:
+            os.environ[key] = value
+            loaded.add(key)
+    return loaded
+
+
+def redact_text(text: str) -> str:
+    secret = os.getenv("SMTP_PASSWORD", "")
+    if secret:
+        text = text.replace(secret, "[REDACTED]")
+    text = SECRET_PATTERN.sub(lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]", text)
+    return EMAIL_PATTERN.sub("[EMAIL_REDACTED]", text)
+
+
+class RedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = redact_text(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            record.exc_text = redact_text(
+                "".join(traceback.format_exception(*record.exc_info)).rstrip()
+            )
+            record.exc_info = None
+        if record.stack_info:
+            record.stack_info = redact_text(record.stack_info)
+        return True
+
+
+def prune_old_logs(log_dir: Path, keep_days: int = 30, today: date | None = None) -> None:
+    if not log_dir.exists():
+        return
+    cutoff = (today or datetime.now().date()) - timedelta(days=keep_days)
+    for path in log_dir.iterdir():
+        match = re.fullmatch(r"monitor\.log\.(\d{4}-\d{2}-\d{2})", path.name)
+        if match and path.is_file():
+            try:
+                if date.fromisoformat(match.group(1)) < cutoff:
+                    path.unlink()
+            except (OSError, ValueError):
+                continue
+
+
+def configure_logging(data_dir: Path) -> logging.Logger:
+    log_dir = data_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    handler = TimedRotatingFileHandler(
+        log_dir / "monitor.log",
+        when="midnight",
+        interval=1,
+        backupCount=30,
+        encoding="utf-8",
+        utc=False,
+    )
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)s [pid=%(process)d] %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S%z",
+        )
+    )
+    handler.addFilter(RedactingFilter())
+    logger = logging.getLogger("btc_monitor")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for existing in list(logger.handlers):
+        logger.removeHandler(existing)
+        existing.close()
+    logger.addHandler(handler)
+    prune_old_logs(log_dir)
+    return logger
 
 
 def utc_now() -> str:
@@ -387,8 +499,15 @@ def send_email(settings: MailSettings, subject: str, text: str, body: str) -> No
         server.send_message(message)
 
 
-def run_monitor(args: argparse.Namespace) -> None:
+def run_monitor(args: argparse.Namespace, logger: logging.Logger | None = None) -> None:
+    log = logger or logging.getLogger("btc_monitor")
+    run_started = time.monotonic()
+    log.info("监控开始 dry_run=%s data_dir=%s", args.dry_run, args.data_dir)
     statistics = load_statistics(Path(args.stats_file))
+    log.info(
+        "统计基准已加载 start=%s end=%s days=%s",
+        statistics["start"], statistics["end"], statistics["days"],
+    )
     data_dir = Path(args.data_dir)
     store_path = data_dir / "trades.json"
     state_path = data_dir / "alert_state.json"
@@ -401,9 +520,19 @@ def run_monitor(args: argparse.Namespace) -> None:
         daily = fetch_yahoo_daily("BTC-USD", start)
     if daily.empty:
         raise RuntimeError("没有可用的已收盘 BTC 日线")
+    log.info(
+        "行情加载完成 source=%s bars=%d first_date=%s latest_date=%s",
+        "csv" if args.input_csv else "Yahoo Finance",
+        len(daily), daily.index[0].date().isoformat(), daily.index[-1].date().isoformat(),
+    )
     frame = add_indicators(daily, CONFIG)
     latest_date = frame.index[-1]
     latest_close = float(frame.close.iloc[-1])
+    log.info(
+        "均线 date=%s close=%.2f " + " ".join(f"ma{period}=%.2f" for period in CONFIG.ma_periods),
+        latest_date.date().isoformat(), latest_close,
+        *(float(frame.iloc[-1][f"ma_{period}"]) for period in CONFIG.ma_periods),
+    )
     all_latest = [
         signal
         for signal in detect_signals(frame, "日线", CONFIG)
@@ -411,6 +540,14 @@ def run_monitor(args: argparse.Namespace) -> None:
     ]
     notified = set(state.get("notified", []))
     fresh_signals = [signal for signal in all_latest if f"signal:{signal.key}" not in notified]
+    if all_latest:
+        for signal in all_latest:
+            log.info(
+                "日线信号 name=%s rule=%s signal_date=%s close=%.4f new=%s",
+                strategy_name(signal), signal.detail, signal.date, signal.close, signal in fresh_signals,
+            )
+    else:
+        log.info("日线信号 date=%s count=0", latest_date.date().isoformat())
     snapshots = []
     for trade in store["trades"]:
         if trade["status"] != "open":
@@ -424,6 +561,14 @@ def run_monitor(args: argparse.Namespace) -> None:
         if item["event"]
         and f"trade:{item['id']}:{item['event']}:{item[item['event'].lower()]}" not in notified
     ]
+    if snapshots:
+        for item in snapshots:
+            log.info(
+                "持仓监控 id=%s return=%.4f unrealized_pnl_usd=%.2f days_held=%d threshold_event=%s",
+                item["id"], item["return"], item["unrealized_pnl_usd"], item["days_held"], item["event"],
+            )
+    else:
+        log.info("持仓监控 count=0")
     print(f"BTC-USD {latest_date:%Y-%m-%d} 已收盘：{format_price(latest_close)}")
     print("；" .join(f"MA{period}={format_price(frame.iloc[-1][f'ma_{period}'])}" for period in CONFIG.ma_periods))
     if not all_latest:
@@ -442,22 +587,44 @@ def run_monitor(args: argparse.Namespace) -> None:
             f"｜浮动盈亏 ${item['unrealized_pnl_usd']:+,.2f}｜持有 {item['days_held']} 天{event}"
         )
     settings = MailSettings.from_env(args.email_to)
+    if settings is None:
+        log.info("邮件配置 configured=False")
+    else:
+        log.info(
+            "邮件配置 configured=True recipients=%d security=%s port=%d",
+            len(settings.recipients), settings.security, settings.port,
+        )
     if not args.dry_run and (fresh_signals or trade_alerts):
         if settings is None:
             print("未配置收件邮箱，本次只在终端显示，未标记为已邮件通知。")
+            log.warning("未配置收件邮箱，提醒未发送且未标记为已通知")
         else:
             if fresh_signals:
+                log.info(
+                    "信号邮件发送开始 signals=%d names=%s",
+                    len(fresh_signals), ",".join(strategy_name(signal) for signal in fresh_signals),
+                )
                 send_email(settings, *build_signal_email(fresh_signals, statistics, frame.iloc[-1], snapshots))
                 notified.update(f"signal:{signal.key}" for signal in fresh_signals)
                 write_json(state_path, {"notified": sorted(notified)[-10000:], "last_run_utc": utc_now()})
+                log.info("信号邮件 SMTP 提交成功 signals=%d", len(fresh_signals))
             if trade_alerts:
+                log.info(
+                    "持仓邮件发送开始 alerts=%d ids=%s",
+                    len(trade_alerts), ",".join(item["id"] for item in trade_alerts),
+                )
                 send_email(settings, *build_trade_email(trade_alerts))
                 notified.update(
                     f"trade:{item['id']}:{item['event']}:{item[item['event'].lower()]}"
                     for item in trade_alerts
                 )
                 write_json(state_path, {"notified": sorted(notified)[-10000:], "last_run_utc": utc_now()})
+                log.info("持仓邮件 SMTP 提交成功 alerts=%d", len(trade_alerts))
             print(f"邮件已提交 SMTP：{len(fresh_signals)} 个信号，{len(trade_alerts)} 个持仓预警。")
+    elif args.dry_run:
+        log.info("预览模式，不发送邮件 fresh_signals=%d trade_alerts=%d", len(fresh_signals), len(trade_alerts))
+    else:
+        log.info("没有待发送的新提醒")
     if not args.dry_run:
         write_json(state_path, {"notified": sorted(notified)[-10000:], "last_run_utc": utc_now()})
     status = {
@@ -471,6 +638,7 @@ def run_monitor(args: argparse.Namespace) -> None:
         "dry_run": args.dry_run,
     }
     write_json(data_dir / "latest_status.json", status)
+    log.info("监控完成 latest_status已保存 elapsed_seconds=%.3f", time.monotonic() - run_started)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -513,16 +681,36 @@ def main() -> int:
     args = build_parser().parse_args()
     data_dir = Path(args.data_dir)
     store_path = data_dir / "trades.json"
+    logger = configure_logging(data_dir)
+    started = time.monotonic()
+    logger.info("程序启动 command=%s data_dir=%s", args.command, data_dir)
+    exit_code = 0
     try:
+        loaded_keys = load_env_file()
+        if loaded_keys:
+            logger.info("已加载 .env 字段 keys=%s", ",".join(sorted(loaded_keys)))
         if args.command == "trade":
             if args.trade_command == "add":
                 trade = add_trade(store_path, args)
+                logger.info(
+                    "交易录入 id=%s entry_date=%s entry_price=%.2f quantity_btc=%s "
+                    "stop_loss=%s take_profit=%s signal=%s",
+                    trade["id"], trade["entry_date"], trade["entry_price"], trade["quantity_btc"],
+                    trade["stop_loss"], trade["take_profit"], trade["signal"],
+                )
                 print("已录入：", end="")
                 print_trade(trade)
             elif args.trade_command == "close":
-                print_trade(close_trade(store_path, args))
+                trade = close_trade(store_path, args)
+                logger.info(
+                    "交易平仓 id=%s exit_date=%s exit_price=%.2f realized_return=%.6f realized_pnl_usd=%.2f",
+                    trade["id"], trade["exit_date"], trade["exit_price"],
+                    trade["realized_return"], trade["realized_pnl_usd"],
+                )
+                print_trade(trade)
             elif args.trade_command == "list":
                 store = read_json(store_path, {"next_id": 1, "trades": []})
+                logger.info("交易查询 count=%d", len(store["trades"]))
                 if not store["trades"]:
                     print("还没有交易记录。")
                 for trade in store["trades"]:
@@ -537,33 +725,47 @@ def main() -> int:
             settings = MailSettings.from_env(args.email_to)
             if settings is None:
                 raise ValueError("请用 --email-to 或 MAIL_TO 设置收件邮箱")
+            logger.info(
+                "测试邮件发送开始 recipients=%d security=%s port=%d",
+                len(settings.recipients), settings.security, settings.port,
+            )
             send_email(
                 settings,
                 "[BTC 监控] 邮件配置测试",
                 "SMTP 配置可用。这是一封测试邮件。",
                 "<h1>BTC 监控</h1><p>SMTP 配置可用。这是一封测试邮件。</p>",
             )
+            logger.info("测试邮件 SMTP 提交成功")
             print("测试邮件已提交 SMTP。")
             return 0
         if args.watch_minutes < 0:
             raise ValueError("watch-minutes 不能小于 0")
         while True:
             try:
-                run_monitor(args)
+                run_monitor(args, logger)
             except (OSError, RuntimeError, ValueError, smtplib.SMTPException) as exc:
                 if not args.watch_minutes:
                     raise
+                logger.exception("本轮监控失败 error_type=%s", type(exc).__name__)
                 print(f"本轮失败：{exc}", file=sys.stderr)
             if not args.watch_minutes:
                 break
             print(f"等待 {args.watch_minutes} 分钟后再次检测，按 Ctrl+C 停止。")
             time.sleep(args.watch_minutes * 60)
     except KeyboardInterrupt:
+        exit_code = 130
+        logger.warning("用户中断运行")
         print("\n已停止。")
     except (OSError, RuntimeError, ValueError, smtplib.SMTPException) as exc:
+        exit_code = 1
+        logger.exception("程序异常 error_type=%s", type(exc).__name__)
         print(f"错误：{exc}", file=sys.stderr)
-        return 1
-    return 0
+    finally:
+        logger.info(
+            "程序结束 command=%s exit_code=%d elapsed_seconds=%.3f",
+            args.command, exit_code, time.monotonic() - started,
+        )
+    return exit_code
 
 
 if __name__ == "__main__":
