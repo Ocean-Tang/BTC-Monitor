@@ -1,6 +1,6 @@
 # BTC-Monitor
 
-BTC-USD 日线信号监控与历史统计工具。当前分析使用 **MA20、MA50、MA200 日均线**，在 UTC 日线收盘后确认信号；交易监控只计算现货持仓，不连接交易所、不自动下单。
+币安现货 BTC/USDT 日线信号监控与历史统计工具。使用 **MA20、MA50、MA200 日均线**，在 UTC 日线收盘后确认信号。只读取公开行情，无需币安 API Key，不访问交易账户、不下单。
 
 > 历史统计不是收益保证。原提醒程序支持日线和周线，新的 `btc_monitor.py` 只发送日线提醒，统计基准为 `results_90d/stats.json`。
 
@@ -11,12 +11,12 @@ BTC-USD 日线信号监控与历史统计工具。当前分析使用 **MA20、MA
 | `btc_monitor.py` | 新主程序：30 类日线信号邮件、模拟持仓盈亏、止盈止损提醒、交易台账。 |
 | `stats_90d.py` | 最近 5 年信号触发后统一 90 个自然日的统计；生成 CSV 和 JSON。 |
 | `btc_alerts.py` | 原日线/周线提醒库；当前提供行情抓取、指标和信号规则，供其他脚本复用。 |
-| `results_90d/stats.json` | 本次邮件提醒使用的基准统计快照，截至 2026-12-29。 |
-| `results_90d/summary.csv` | 30 类信号及买卖合计的胜率、平均幅度、持续时间、风险。 |
-| `results_90d/events.csv` | 575 条逐次信号明细，其中 552 条有完整 90 天观察期。 |
-| `reports/BTC_90D.xlsx` | 可筛选的统计报表，包含统计汇总、逐次明细和日线行情。 |
+| `results_90d/stats.json` | 邮件使用的币安 BTCUSDT 统计快照及买卖合计，截至 2026-12-30。 |
+| `results_90d/summary.csv` | 30 类信号的胜率、平均幅度、持续时间、风险。 |
+| `results_90d/events.csv` | 557 条逐次信号明细，其中 535 条有完整 90 天观察期。 |
+| `reports/BTC_90D.xlsx` | 旧 Yahoo BTC-USD 统计报表，并非当前币安基准。 |
 | `monitor_data/logs/monitor.log` | 运行时自动生成的日志，按天轮转，保留30天；该目录不会提交到 Git。 |
-| `data/btc_daily_warmup.csv` | 复现本次统计的 BTC-USD 日线，含额外预热数据。 |
+| `data/btc_daily_warmup.csv` | 旧 Yahoo BTC-USD 日线，含额外预热数据，仅供历史复算。 |
 | `README_monitor.md` | 邮件配置、每天定时运行、录入交易、止盈止损的使用说明。 |
 | `README_ALERTS.md` | 原日线/周线提醒程序和信号规则说明。 |
 
@@ -61,24 +61,24 @@ python btc_monitor.py trade close --id T0001 --date 2026-12-20 --price 55000
 
 ## 统计口径
 
-- 数据源：Yahoo Finance `BTC-USD`，UTC 日线，美元计价。
-- 区间：2021-12-30 至 2026-12-29；均线和前置信号使用分析期前的预热数据。
+- 数据源：币安现货 `BTCUSDT`，UTC 日线，USDT 计价；北京时间次日 08:00 收盘。
+- 区间：2021-12-31 至 2026-12-30；均线和前置信号使用分析期前的预热数据。
 - 信号：MA20、MA50、MA200 各自的葛兰碧 4 个买入点与 4 个卖出点，加上 3 对均线的金叉、死叉，共 30 类。
 - 起算：信号日收盘确认，以次日开盘价为基价；第 90 天收盘判断方向，买入后上涨或卖出后下跌算命中，持平不算胜。
-- 样本：共触发 575 次，完整观察 552 次；未满 90 天的 23 次只计触发次数。
+- 样本：共触发 557 次，完整观察 535 次；未满 90 天的 22 次只计触发次数。
 - 信号各自统计，不合并共振信号，不重复过滤同一观察窗口，不计算手续费、杠杆和止盈止损。
 - `summary.csv` 中比例为小数，`0.65` 表示 65%；`mean_end` 对卖出按方向取反，负值表示 BTC 反而上涨。
 - `mean_best` 是买入后平均最大涨幅或卖出后平均最大跌幅，`best_ever` 是历史单次最大有利幅度；`mean_days` 是首次达到最高价或最低价的时间，不代表连续涨跌；`mean_risk` 是平均最大反向幅度。
 
 ## 复现统计
 
-本地 CSV 已包含预热数据，不依赖网络即可复算：
+从币安公开行情复算当前基准；省略 `--end` 时默认截止 UTC 昨日：
 
 ```powershell
-python stats_90d.py --end 2026-12-29 --input-csv data/btc_daily_warmup.csv --output-dir results_90d
+python stats_90d.py --end 2026-12-30 --output-dir results_90d
 ```
 
-不带 `--input-csv` 时从 Yahoo Finance 获取行情，默认截止 UTC 昨日并向前取 5 年。更新统计后，邮件将读取新生成的 `results_90d/stats.json`。
+在线监控会检查统计来源与交易对。使用 `--input-csv` 离线复算时请指定单独目录，例如 `--output-dir results_csv`，以免覆盖币安基准。
 
 ## 测试
 

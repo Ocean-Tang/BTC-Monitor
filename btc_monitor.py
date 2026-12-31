@@ -24,8 +24,10 @@ from typing import Any
 
 import pandas as pd
 
-from btc_alerts import Signal, add_indicators, clean_ohlcv, detect_signals, fetch_yahoo_daily
-from stats_90d import CONFIG, strategy_name, strategy_names
+from btc_alerts import (
+    DEFAULT_SYMBOL, Signal, add_indicators, clean_ohlcv, detect_signals, fetch_binance_daily, require_latest_daily,
+)
+from stats_90d import CONFIG, strategy_name, strategy_names, validate_daily
 
 
 ROOT = Path(__file__).resolve().parent
@@ -181,8 +183,8 @@ def format_rate(value: float | None) -> str:
     return "n.a." if value is None else f"{value * 100:.2f}%"
 
 
-def format_price(value: float | None) -> str:
-    return "n.a." if value is None else f"${value:,.2f}"
+def format_price(value: float | None, currency: str = "USDT") -> str:
+    return "n.a." if value is None else f"{value:,.2f} {currency}"
 
 
 def parse_day(value: str) -> date:
@@ -226,7 +228,7 @@ def add_trade(store_path: Path, args: argparse.Namespace) -> dict:
     store["next_id"] += 1
     trade = {
         "id": trade_id,
-        "symbol": "BTC-USD",
+        "symbol": DEFAULT_SYMBOL,
         "status": "open",
         "entry_date": opened.isoformat(),
         "entry_price": entry,
@@ -297,17 +299,18 @@ def trade_snapshot(trade: dict, latest_date: date, price: float) -> dict | None:
 
 
 def print_trade(trade: dict) -> None:
+    currency = "USDT" if trade.get("symbol") == DEFAULT_SYMBOL else "USD"
     if trade["status"] == "closed":
         print(
-            f"{trade['id']} 已平仓 | {trade['entry_date']} 买入 {format_price(trade['entry_price'])} "
-            f"| {trade['exit_date']} 卖出 {format_price(trade['exit_price'])} "
-            f"| 收益 {format_pct(trade['realized_return'])} | 盈亏 ${trade['realized_pnl_usd']:+,.2f}"
+            f"{trade['id']} 已平仓 | {trade['entry_date']} 买入 {format_price(trade['entry_price'], currency)} "
+            f"| {trade['exit_date']} 卖出 {format_price(trade['exit_price'], currency)} "
+            f"| 收益 {format_pct(trade['realized_return'])} | 盈亏 {trade['realized_pnl_usd']:+,.2f} {currency}"
         )
         return
     print(
-        f"{trade['id']} 持仓 | {trade['entry_date']} | {format_price(trade['entry_price'])} "
-        f"| {trade['quantity_btc']:.8f} BTC | 止损 {format_price(trade.get('stop_loss'))} "
-        f"| 止盈 {format_price(trade.get('take_profit'))} | {trade['signal']}"
+        f"{trade['id']} 持仓 | {trade['entry_date']} | {format_price(trade['entry_price'], currency)} "
+        f"| {trade['quantity_btc']:.8f} BTC | 止损 {format_price(trade.get('stop_loss'), currency)} "
+        f"| 止盈 {format_price(trade.get('take_profit'), currency)} | {trade['signal']}"
     )
 
 
@@ -369,7 +372,7 @@ def build_signal_email(
     names = [strategy_name(signal) for signal in signals]
     subject = f"[BTC 日线提醒] {names[0]}" + (f" 等 {len(names)} 个信号" if len(names) > 1 else "")
     text = [
-        f"BTC-USD 于 {signals[0].date} 收盘触发 {len(signals)} 个信号。",
+        f"{DEFAULT_SYMBOL} 于 {signals[0].date} 收盘触发 {len(signals)} 个信号。",
         f"统计区间：{statistics['start']} 至 {statistics['end']}；统一观察90天。",
     ]
     sections = []
@@ -390,23 +393,23 @@ def build_signal_email(
         rows = []
         for item in snapshots:
             text.append(
-                f"{item['id']}：{format_pct(item['return'])}，浮动盈亏 ${item['unrealized_pnl_usd']:+,.2f}，"
+                f"{item['id']}：{format_pct(item['return'])}，浮动盈亏 {item['unrealized_pnl_usd']:+,.2f} USDT，"
                 f"持有 {item['days_held']} 天"
             )
             rows.append(
                 f"<tr><td>{item['id']}</td><td>{html.escape(item['signal'])}</td>"
-                f"<td>{format_pct(item['return'])}</td><td>${item['unrealized_pnl_usd']:+,.2f}</td>"
+                f"<td>{format_pct(item['return'])}</td><td>{item['unrealized_pnl_usd']:+,.2f}</td>"
                 f"<td>{item['days_held']}</td></tr>"
             )
         positions = (
             "<h2>当前持仓</h2><table style='border-collapse:collapse;width:100%'>"
-            "<tr><th>编号</th><th>依据</th><th>涨跌幅</th><th>浮动盈亏 USD</th><th>持有天数</th></tr>"
+            "<tr><th>编号</th><th>依据</th><th>涨跌幅</th><th>浮动盈亏 USDT</th><th>持有天数</th></tr>"
             + "".join(rows)
             + "</table>"
         )
     body = (
         "<main style='font-family:Arial,Microsoft YaHei,sans-serif;max-width:720px;margin:auto;color:#18313b'>"
-        f"<h1>BTC 日线信号提醒</h1><p>{signals[0].date} 已收盘，触发 {len(signals)} 个信号。</p>"
+        f"<h1>{DEFAULT_SYMBOL} 日线信号提醒</h1><p>{signals[0].date} 已收盘，触发 {len(signals)} 个信号。</p>"
         f"<p>统计区间：{statistics['start']} 至 {statistics['end']}，统一观察90天。</p>"
         + "".join(sections)
         + f"<p>{html.escape(ma_text)}</p>{positions}"
@@ -424,18 +427,18 @@ def build_trade_email(alerts: list[dict]) -> tuple[str, str, str]:
         threshold = item["stop_loss"] if item["event"] == "STOP_LOSS" else item["take_profit"]
         text.append(
             f"{item['id']} {label}｜阈值 {format_price(threshold)}｜收盘 {format_price(item['current_price'])}"
-            f"｜收益 {format_pct(item['return'])}｜浮动盈亏 ${item['unrealized_pnl_usd']:+,.2f}"
+            f"｜收益 {format_pct(item['return'])}｜浮动盈亏 {item['unrealized_pnl_usd']:+,.2f} USDT"
         )
         rows.append(
             f"<tr><td>{item['id']}</td><td>{label}</td><td>{format_price(threshold)}</td>"
             f"<td>{format_price(item['current_price'])}</td><td>{format_pct(item['return'])}</td>"
-            f"<td>${item['unrealized_pnl_usd']:+,.2f}</td></tr>"
+            f"<td>{item['unrealized_pnl_usd']:+,.2f}</td></tr>"
         )
     body = (
         "<main style='font-family:Arial,Microsoft YaHei,sans-serif;max-width:720px;margin:auto'>"
         "<h1>BTC 持仓预警</h1><p>以下持仓按已收盘日线触发提醒，程序未自动平仓。</p>"
         "<table style='border-collapse:collapse;width:100%'><tr><th>编号</th><th>类型</th><th>阈值</th>"
-        "<th>收盘价</th><th>收益</th><th>浮动盈亏 USD</th></tr>"
+        "<th>收盘价</th><th>收益</th><th>浮动盈亏 USDT</th></tr>"
         + "".join(rows)
         + "</table></main>"
     )
@@ -516,13 +519,18 @@ def run_monitor(args: argparse.Namespace, logger: logging.Logger | None = None) 
     if args.input_csv:
         daily = clean_ohlcv(pd.read_csv(args.input_csv))
     else:
-        start = pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=800)
-        daily = fetch_yahoo_daily("BTC-USD", start)
+        today = pd.Timestamp.now(tz="UTC").normalize()
+        start = today - timedelta(days=800)
+        daily = fetch_binance_daily(DEFAULT_SYMBOL, start, end_exclusive=today)
+        require_latest_daily(daily, today)
+        validate_daily(daily, start, today - timedelta(days=1))
+        if statistics.get("symbol") != DEFAULT_SYMBOL or statistics.get("source") != "Binance":
+            raise ValueError("请用 python stats_90d.py 重新生成币安 BTCUSDT 统计，避免混用不同市场的数据")
     if daily.empty:
         raise RuntimeError("没有可用的已收盘 BTC 日线")
     log.info(
         "行情加载完成 source=%s bars=%d first_date=%s latest_date=%s",
-        "csv" if args.input_csv else "Yahoo Finance",
+        "csv" if args.input_csv else f"Binance {DEFAULT_SYMBOL}",
         len(daily), daily.index[0].date().isoformat(), daily.index[-1].date().isoformat(),
     )
     frame = add_indicators(daily, CONFIG)
@@ -552,6 +560,9 @@ def run_monitor(args: argparse.Namespace, logger: logging.Logger | None = None) 
     for trade in store["trades"]:
         if trade["status"] != "open":
             continue
+        if trade.get("symbol") != DEFAULT_SYMBOL:
+            log.warning("跳过非 BTCUSDT 持仓 id=%s，不能直接按 USDT 估值", trade["id"])
+            continue
         snapshot = trade_snapshot(trade, latest_date.date(), latest_close)
         if snapshot is not None:
             snapshots.append(snapshot)
@@ -569,7 +580,7 @@ def run_monitor(args: argparse.Namespace, logger: logging.Logger | None = None) 
             )
     else:
         log.info("持仓监控 count=0")
-    print(f"BTC-USD {latest_date:%Y-%m-%d} 已收盘：{format_price(latest_close)}")
+    print(f"{DEFAULT_SYMBOL} {latest_date:%Y-%m-%d} 已收盘：{format_price(latest_close)}")
     print("；" .join(f"MA{period}={format_price(frame.iloc[-1][f'ma_{period}'])}" for period in CONFIG.ma_periods))
     if not all_latest:
         print("最新日线没有新信号。")
@@ -584,7 +595,7 @@ def run_monitor(args: argparse.Namespace, logger: logging.Logger | None = None) 
             event = "｜已触发止盈"
         print(
             f"{item['id']}｜{item['signal']}｜持仓收益 {format_pct(item['return'])}"
-            f"｜浮动盈亏 ${item['unrealized_pnl_usd']:+,.2f}｜持有 {item['days_held']} 天{event}"
+            f"｜浮动盈亏 {item['unrealized_pnl_usd']:+,.2f} USDT｜持有 {item['days_held']} 天{event}"
         )
     settings = MailSettings.from_env(args.email_to)
     if settings is None:
@@ -628,7 +639,7 @@ def run_monitor(args: argparse.Namespace, logger: logging.Logger | None = None) 
     if not args.dry_run:
         write_json(state_path, {"notified": sorted(notified)[-10000:], "last_run_utc": utc_now()})
     status = {
-        "symbol": "BTC-USD",
+        "symbol": DEFAULT_SYMBOL,
         "as_of_date": latest_date.date().isoformat(),
         "close": latest_close,
         "ma": {str(period): float(frame.iloc[-1][f"ma_{period}"]) for period in CONFIG.ma_periods},
@@ -656,20 +667,20 @@ def build_parser() -> argparse.ArgumentParser:
     trade_commands = trade.add_subparsers(dest="trade_command", required=True)
     add = trade_commands.add_parser("add", help="录入一笔买入")
     add.add_argument("--date", required=True, help="买入日期 YYYY-MM-DD")
-    add.add_argument("--price", required=True, type=float, help="实际买入均价 USD")
+    add.add_argument("--price", required=True, type=float, help="实际买入均价 USDT")
     add.add_argument("--quantity", required=True, type=float, help="BTC 数量，例如 0.01")
     add.add_argument("--signal", help="关联信号，例如 'MA200 买入点4'")
     add.add_argument("--note", help="备注")
     stops = add.add_mutually_exclusive_group()
-    stops.add_argument("--stop-loss", type=float, help="止损价 USD")
+    stops.add_argument("--stop-loss", type=float, help="止损价 USDT")
     stops.add_argument("--stop-loss-pct", type=float, help="止损百分比，例如 12 表示低于买价 12%%")
     targets = add.add_mutually_exclusive_group()
-    targets.add_argument("--take-profit", type=float, help="止盈价 USD")
+    targets.add_argument("--take-profit", type=float, help="止盈价 USDT")
     targets.add_argument("--take-profit-pct", type=float, help="止盈百分比，例如 25 表示高于买价 25%%")
     close = trade_commands.add_parser("close", help="录入实际卖出并结束监控")
     close.add_argument("--id", required=True, help="交易编号，例如 T0001")
     close.add_argument("--date", required=True, help="卖出日期 YYYY-MM-DD")
-    close.add_argument("--price", required=True, type=float, help="实际卖出均价 USD")
+    close.add_argument("--price", required=True, type=float, help="实际卖出均价 USDT")
     trade_commands.add_parser("list", help="列出交易记录")
     trade_commands.add_parser("strategies", help="列出 30 类信号名称")
     test = subparsers.add_parser("email-test", parents=[common], help="发送一封 SMTP 配置测试邮件")

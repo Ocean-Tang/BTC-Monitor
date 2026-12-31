@@ -1,6 +1,6 @@
 # BTC 信号邮件与持仓监控
 
-`btc_monitor.py` 使用 MA20、MA50、MA200 日均线，覆盖 24 个葛兰碧信号和 6 个均线交叉。信号在 UTC 日线收盘后确认，只在首次发现时发送邮件。程序不连接交易所，不自动下单。
+`btc_monitor.py` 使用币安现货 BTC/USDT 的 MA20、MA50、MA200 日均线，覆盖 24 个葛兰碧信号和 6 个均线交叉。信号在 UTC 日线收盘后确认，只在首次发现时发送邮件。仅查询公开行情，无需币安 API Key，不访问账户、不下单。
 
 ## 1. 准备
 
@@ -11,7 +11,7 @@ pip install -r requirements.txt
 python btc_monitor.py monitor --dry-run
 ```
 
-邮件中的胜率、平均涨跌幅、最大幅度等读取 `results_90d/stats.json`，即本次最近5年、统一90天的统计。该统计固定截至 2026-12-29。需要重新统计时：
+邮件中的胜率、平均涨跌幅、最大幅度等读取 `results_90d/stats.json`，使用最近 5 年、统一 90 天的统计。本次币安基准截至 2026-12-30。若仍是旧版或 CSV 基准，在线监控会拒绝混用。重新统计时执行：
 
 ```powershell
 python stats_90d.py --output-dir results_90d
@@ -57,6 +57,8 @@ python btc_monitor.py monitor --watch-minutes 1440
 
 也可以让 Windows 任务计划程序每天 08:15（香港时间）运行一次 `monitor`，避开 UTC 日线刚收盘的时间。命令行 `monitor` 比旧提醒程序的 `run_once` 更适合本任务，不会输出周线信号。
 
+在线监控要求最近 800 根 UTC 日线连续，最新一根须为 UTC 昨日。缺日或行情异常时记录错误并停止本轮，不用旧价格发信。`--input-csv` 可回放历史 BTCUSDT 日线，不检查是否更新至昨日。
+
 邮件内容：
 
 - 信号名称、规则、触发日期和收盘价。
@@ -90,7 +92,7 @@ python btc_monitor.py trade add --date 2026-12-01 --price 50000 --quantity 0.02 
 python btc_monitor.py trade close --id T0001 --date 2026-12-20 --price 55000
 ```
 
-监控时显示当前涨跌幅、浮动盈亏美元金额和持有天数。没有设置止盈止损也可以录入。
+买卖价、止损价、止盈价和盈亏均按 USDT 计。为兼容旧台账，JSON 仍保留 `cost_usd`、`realized_pnl_usd`、`unrealized_pnl_usd` 字段名。旧 BTC-USD 持仓不会自动换算；监控会跳过并记录警告。
 
 ## 5. 数据与限制
 

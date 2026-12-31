@@ -8,11 +8,16 @@ import json
 import sys
 import time
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 from pathlib import Path
 from typing import Iterable
 
 import pandas as pd
 import requests
+
+
+DEFAULT_SYMBOL = "BTCUSDT"
+BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 
 
 @dataclass(frozen=True)
@@ -56,48 +61,73 @@ class Signal:
         )
 
 
-def fetch_yahoo_daily(symbol: str, start: pd.Timestamp, timeout: int = 30) -> pd.DataFrame:
-    end = pd.Timestamp.now(tz="UTC") + pd.Timedelta(days=1)
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
-    params = {
-        "period1": int(start.timestamp()),
-        "period2": int(end.timestamp()),
-        "interval": "1d",
-        "events": "history",
-        "includePrePost": "false",
-    }
+def fetch_binance_daily(
+    symbol: str, start: pd.Timestamp, timeout: int = 30, *, end_exclusive: pd.Timestamp | None = None
+) -> pd.DataFrame:
+    start = pd.Timestamp(start)
+    start = start.tz_localize("UTC") if start.tzinfo is None else start.tz_convert("UTC")
+    end = pd.Timestamp.now(tz="UTC").normalize()
+    if end_exclusive is not None:
+        end = min(end, pd.to_datetime(end_exclusive, utc=True).normalize())
+    cursor_ms = int(start.normalize().timestamp() * 1000)
+    end_ms = int(end.timestamp() * 1000)
     headers = {"User-Agent": "Mozilla/5.0 (compatible; BTC-MA-Alerts/1.0)"}
-    last_error: Exception | None = None
-    for attempt in range(3):
-        try:
-            response = requests.get(url, params=params, headers=headers, timeout=timeout)
-            response.raise_for_status()
-            payload = response.json()
-            chart = payload.get("chart", {})
-            if chart.get("error"):
-                raise RuntimeError(f"Yahoo Finance: {chart['error']}")
-            results = chart.get("result") or []
-            if not results:
-                raise RuntimeError("Yahoo Finance 没有返回行情数据")
-            result = results[0]
-            timestamps = result.get("timestamp") or []
-            quotes = result["indicators"]["quote"][0]
-            frame = pd.DataFrame(
-                {
-                    "date": pd.to_datetime(timestamps, unit="s", utc=True),
-                    "open": quotes.get("open"),
-                    "high": quotes.get("high"),
-                    "low": quotes.get("low"),
-                    "close": quotes.get("close"),
-                    "volume": quotes.get("volume"),
-                }
-            )
-            return clean_ohlcv(frame)
-        except (requests.RequestException, KeyError, IndexError, TypeError, ValueError, RuntimeError) as exc:
-            last_error = exc
-            if attempt < 2:
-                time.sleep(2**attempt)
-    raise RuntimeError(f"获取行情失败：{last_error}")
+    rows = []
+    while cursor_ms < end_ms:
+        params = {
+            "symbol": symbol,
+            "interval": "1d",
+            "startTime": cursor_ms,
+            "endTime": end_ms - 1,
+            "limit": 1000,
+        }
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = requests.get(BINANCE_KLINES_URL, params=params, headers=headers, timeout=timeout)
+                response.raise_for_status()
+                batch = response.json()
+                if not isinstance(batch, list):
+                    raise RuntimeError(f"币安返回异常：{batch}")
+                if any(not isinstance(row, list) or len(row) < 6 or not isinstance(row[0], int) for row in batch):
+                    raise RuntimeError("币安返回的 K 线格式异常")
+                break
+            except (requests.RequestException, TypeError, ValueError, RuntimeError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(2**attempt)
+        else:
+            raise RuntimeError(f"获取币安行情失败：{last_error}")
+        if not batch:
+            break
+        rows.extend(batch)
+        next_cursor_ms = int(batch[-1][0]) + 86_400_000
+        if next_cursor_ms <= cursor_ms:
+            raise RuntimeError("币安返回了无效的 K 线时间戳")
+        cursor_ms = next_cursor_ms
+        if len(batch) < 1000:
+            break
+    if not rows:
+        raise RuntimeError("币安没有返回行情数据")
+    frame = pd.DataFrame(
+        {
+            "date": pd.to_datetime([row[0] for row in rows], unit="ms", utc=True),
+            "open": [row[1] for row in rows],
+            "high": [row[2] for row in rows],
+            "low": [row[3] for row in rows],
+            "close": [row[4] for row in rows],
+            "volume": [row[5] for row in rows],
+        }
+    )
+    daily = clean_ohlcv(frame)
+    return daily[daily.index < end]
+
+
+def require_latest_daily(daily: pd.DataFrame, today: pd.Timestamp) -> None:
+    expected = today - timedelta(days=1)
+    if daily.empty or daily.index[-1] != expected:
+        actual = "无数据" if daily.empty else daily.index[-1].date().isoformat()
+        raise RuntimeError(f"币安行情未更新到最新已收盘日线：expected={expected.date()} actual={actual}")
 
 
 def clean_ohlcv(frame: pd.DataFrame) -> pd.DataFrame:
@@ -372,7 +402,8 @@ def run_once(args: argparse.Namespace, config: Config) -> list[Signal]:
         source = pd.read_csv(args.input_csv)
         raw_daily = clean_ohlcv(source)
     else:
-        raw_daily = fetch_yahoo_daily(args.symbol, analysis_start - pd.Timedelta(days=warmup_days))
+        raw_daily = fetch_binance_daily(args.symbol, analysis_start - timedelta(days=warmup_days), end_exclusive=now)
+        require_latest_daily(raw_daily, now)
     if raw_daily.empty:
         raise RuntimeError("没有可用的已收盘日线数据")
     raw_weekly = daily_to_weekly(raw_daily)
@@ -410,7 +441,7 @@ def run_once(args: argparse.Namespace, config: Config) -> list[Signal]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="BTC 日线/周线 MA50、MA200 提醒工具")
-    parser.add_argument("--symbol", default="BTC-USD", help="Yahoo Finance 标的，默认 BTC-USD")
+    parser.add_argument("--symbol", default=DEFAULT_SYMBOL, help="币安现货交易对，默认 BTCUSDT")
     parser.add_argument("--years", type=int, default=5, help="输出历史年数，默认 5")
     parser.add_argument("--input-csv", help="可选：使用本地 OHLCV CSV，跳过网络请求")
     parser.add_argument("--output-dir", default="results", help="结果目录，默认 results")

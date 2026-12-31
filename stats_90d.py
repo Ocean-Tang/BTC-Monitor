@@ -1,4 +1,4 @@
-"""BTC-USD 日线：逐次统计 30 类信号之后 90 个自然日的表现。"""
+"""BTCUSDT 日线：逐次统计 30 类信号之后 90 个自然日的表现。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from statistics import fmean
 
 import pandas as pd
 
-from btc_alerts import Config, Signal, add_indicators, clean_ohlcv, detect_signals, fetch_yahoo_daily
+from btc_alerts import Config, DEFAULT_SYMBOL, Signal, add_indicators, clean_ohlcv, detect_signals, fetch_binance_daily
 
 
 PERIODS = (20, 50, 200)
@@ -141,14 +141,17 @@ def main() -> None:
     if args.input_csv:
         daily = clean_ohlcv(pd.read_csv(args.input_csv))
     else:
-        daily = fetch_yahoo_daily("BTC-USD", end - pd.DateOffset(years=6))
+        daily = fetch_binance_daily(DEFAULT_SYMBOL, end - pd.DateOffset(years=6), end_exclusive=end + timedelta(days=1))
     result = analyze(daily, end)
+    result["source"] = "csv" if args.input_csv else "Binance"
+    if not args.input_csv:
+        result["symbol"] = DEFAULT_SYMBOL
     folder = args.output_dir
     folder.mkdir(parents=True, exist_ok=True)
     for table in ("summary", "events"):
         pd.DataFrame(result[table]).to_csv(folder / f"{table}.csv", index=False, encoding="utf-8-sig")
     (folder / "stats.json").write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-    print(f"BTC-USD | {result['start']} 至 {result['end']} | 完整信号截至 {result['last_eligible']}")
+    print(f"{result.get('symbol', 'CSV')} | {result['start']} 至 {result['end']} | 完整信号截至 {result['last_eligible']}")
     print(pd.DataFrame(result["summary"] + result["totals"]).round(6).to_string(index=False))
 
 

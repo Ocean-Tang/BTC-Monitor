@@ -56,6 +56,7 @@ class MonitorTests(unittest.TestCase):
     def test_trade_lifecycle_and_thresholds(self):
         trade = add_trade(self.store, self.entry)
         self.assertEqual(trade["id"], "T0001")
+        self.assertEqual(trade["symbol"], "BTCUSDT")
         self.assertEqual((trade["stop_loss"], trade["take_profit"]), (88.0, 125.0))
         below = trade_snapshot(trade, pd.Timestamp("2024-01-10").date(), 87.9)
         above = trade_snapshot(trade, pd.Timestamp("2024-01-10").date(), 125.0)
@@ -88,6 +89,8 @@ class MonitorTests(unittest.TestCase):
         signal = make_signal(index[-1], "日线", "葛兰碧法则", "BUY_4", "买入", 100.0, "测试", ma=200)
         subject, text, body = build_signal_email([signal], statistics, add_indicators(daily, CONFIG).iloc[-1], [])
         self.assertIn("MA200 买入点4", subject)
+        self.assertIn("BTCUSDT", body)
+        self.assertIn("100.00 USDT", text)
         self.assertIn("90天胜率：n.a.", text)
         self.assertIn("平均达峰天数：n.a.", text)
         self.assertIn("有效样本少于 10 次", body)
@@ -232,6 +235,43 @@ class MonitorTests(unittest.TestCase):
             self.assertTrue(any(key.startswith("signal:") for key in state["notified"]))
             run_monitor(args)
             self.assertEqual(send.call_count, 1)
+
+    def test_stale_binance_data_is_rejected(self):
+        root = Path(__file__).resolve().parents[1]
+        index = pd.date_range("2024-01-01", periods=2, freq="D", tz="UTC")
+        daily = pd.DataFrame(
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0}, index=index
+        )
+        args = arguments(
+            data_dir=self.temp.name, stats_file=str(root / "results_90d" / "stats.json"),
+            email_to=None, input_csv=None, dry_run=True, watch_minutes=0,
+        )
+        with patch("btc_monitor.fetch_binance_daily", return_value=daily):
+            with self.assertRaisesRegex(RuntimeError, "未更新到最新已收盘日线"):
+                run_monitor(args)
+        self.assertFalse((Path(self.temp.name) / "latest_status.json").exists())
+
+    def test_live_monitor_rejects_gaps_and_unrelated_statistics(self):
+        root = Path(__file__).resolve().parents[1]
+        today = pd.Timestamp.now(tz="UTC").normalize()
+        index = pd.date_range(end=today, periods=801, freq="D")[:-1]
+        daily = pd.DataFrame(
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0}, index=index
+        )
+        args = arguments(
+            data_dir=self.temp.name, stats_file=str(root / "results_90d" / "stats.json"),
+            email_to=None, input_csv=None, dry_run=True, watch_minutes=0,
+        )
+        with patch("btc_monitor.fetch_binance_daily", return_value=daily.drop(index[-2])):
+            with self.assertRaisesRegex(ValueError, "缺少"):
+                run_monitor(args)
+        statistics = load_statistics(Path(args.stats_file))
+        statistics["symbol"] = "BTC-USD"
+        with patch("btc_monitor.fetch_binance_daily", return_value=daily), patch(
+            "btc_monitor.load_statistics", return_value=statistics
+        ):
+            with self.assertRaisesRegex(ValueError, "混用"):
+                run_monitor(args)
 
 
 if __name__ == "__main__":
